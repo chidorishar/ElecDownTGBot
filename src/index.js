@@ -87,9 +87,20 @@ function getUser(chatId) {
 }
 
 function updateStoredDates(queue, schedule) {
+  const prevByDate = state.schedules[queue]?.byDate || {};
   const nextByDate = {};
-  if (schedule.todayHash !== null) nextByDate[schedule.todayDate] = schedule.todayHash;
-  if (schedule.tomorrowHash !== null) nextByDate[schedule.tomorrowDate] = schedule.tomorrowHash;
+  // Preserve prior hashes if API temporarily omits a date; prune older past dates
+  if (schedule.todayHash !== null) {
+    nextByDate[schedule.todayDate] = schedule.todayHash;
+  } else if (prevByDate[schedule.todayDate] !== undefined) {
+    nextByDate[schedule.todayDate] = prevByDate[schedule.todayDate];
+  }
+
+  if (schedule.tomorrowHash !== null) {
+    nextByDate[schedule.tomorrowDate] = schedule.tomorrowHash;
+  } else if (prevByDate[schedule.tomorrowDate] !== undefined) {
+    nextByDate[schedule.tomorrowDate] = prevByDate[schedule.tomorrowDate];
+  }
 
   state.schedules[queue] = {
     byDate: nextByDate,
@@ -138,10 +149,16 @@ async function handleShowSchedule(ctx) {
   if (Date.now() - lastReq < USER_COOLDOWN_MS) {
     return ctx.reply("⏳ Зачекайте кілька секунд перед наступним запитом.");
   }
+  if (userLastRequest.size > 1000) {
+    const cutoff = Date.now() - USER_COOLDOWN_MS;
+    for (const [k, ts] of userLastRequest.entries()) {
+      if (ts < cutoff) userLastRequest.delete(k);
+    }
+  }
   userLastRequest.set(chatId, Date.now());
 
   try {
-    await ctx.replyWithChatAction("upload_photo");
+    await ctx.replyWithChatAction("upload_photo").catch(() => {});
     await sendScheduleCard(ctx, user.queue);
   } catch (err) {
     console.error(`Error sending schedule for queue ${user.queue}:`, err.message);
@@ -218,6 +235,12 @@ bot.command("address", async (ctx) => {
   if (Date.now() - lastReq < USER_COOLDOWN_MS) {
     return ctx.reply("⏳ Зачекайте кілька секунд перед наступним запитом.");
   }
+  if (userLastRequest.size > 1000) {
+    const cutoff = Date.now() - USER_COOLDOWN_MS;
+    for (const [k, ts] of userLastRequest.entries()) {
+      if (ts < cutoff) userLastRequest.delete(k);
+    }
+  }
   userLastRequest.set(chatId, Date.now());
 
   const query = ctx.match?.trim();
@@ -268,7 +291,7 @@ bot.callbackQuery(/^set_queue:(.+)$/, async (ctx) => {
   await ctx.editMessageText(
     `✅ Обрано чергу <b>${queue}</b>. Сповіщення про зміни графіка увімкнено (перевірка кожні ${POLL_INTERVAL_LABEL}).`,
     { parse_mode: "HTML" }
-  );
+  ).catch(() => {});
 
   try {
     await sendScheduleCard(ctx, queue);
@@ -303,11 +326,15 @@ async function notifySubscriber(chatId, queue, imgBuffer, caption) {
     if (sendErr.error_code === 429 && sendErr.parameters?.retry_after) {
       const waitMs = (sendErr.parameters.retry_after + 1) * 1000;
       await sleep(waitMs);
-      await bot.api.sendPhoto(
-        chatId,
-        new InputFile(imgBuffer, `schedule_${queue}.png`),
-        { caption, parse_mode: "HTML" }
-      );
+      try {
+        await bot.api.sendPhoto(
+          chatId,
+          new InputFile(imgBuffer, `schedule_${queue}.png`),
+          { caption, parse_mode: "HTML" }
+        );
+      } catch (retryErr) {
+        console.error(`Retry failed for ${chatId}:`, retryErr.message);
+      }
       return;
     }
     console.error(`Failed to notify ${chatId}:`, sendErr.message);
