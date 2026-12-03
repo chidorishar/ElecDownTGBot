@@ -16,7 +16,7 @@ if (!token) {
 }
 
 function resolvePollIntervalMs() {
-  const minMs = 1000; // Safety floor: 1 second
+  const minMs = 1000;
   if (process.env.POLL_INTERVAL_MS) {
     return Math.max(minMs, Number(process.env.POLL_INTERVAL_MS) || 300000);
   }
@@ -26,7 +26,7 @@ function resolvePollIntervalMs() {
   if (process.env.POLL_INTERVAL_MINUTES) {
     return Math.max(minMs, (Number(process.env.POLL_INTERVAL_MINUTES) || 5) * 60 * 1000);
   }
-  return 300000; // Default: 5 minutes
+  return 300000;
 }
 
 function formatIntervalLabel(ms) {
@@ -40,15 +40,15 @@ function formatIntervalLabel(ms) {
 
 const POLL_INTERVAL_MS = resolvePollIntervalMs();
 const POLL_INTERVAL_LABEL = formatIntervalLabel(POLL_INTERVAL_MS);
-const ON_DEMAND_CACHE_TTL_MS = 60 * 1000; // 60s cache to prevent button-spamming the provider API
-const USER_COOLDOWN_MS = 5 * 1000; // 5s per-user cooldown on on-demand requests
-const TELEGRAM_SEND_PACE_MS = 40; // ~25 msg/sec to stay safely below Telegram's 30 msg/sec limit
+const ON_DEMAND_CACHE_TTL_MS = 60 * 1000;
+const USER_COOLDOWN_MS = 5 * 1000;
+const TELEGRAM_SEND_PACE_MS = 40;
 
 const bot = new Bot(token);
 const state = loadState();
 
-const scheduleCache = new Map(); // queue -> { schedule, imgBuffer, cachedAt }
-const userLastRequest = new Map(); // chatId -> timestamp
+const scheduleCache = new Map();
+const userLastRequest = new Map();
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -86,6 +86,18 @@ function getUser(chatId) {
   return state.users[key];
 }
 
+function updateStoredDates(queue, schedule) {
+  const nextByDate = {};
+  if (schedule.todayHash !== null) nextByDate[schedule.todayDate] = schedule.todayHash;
+  if (schedule.tomorrowHash !== null) nextByDate[schedule.tomorrowDate] = schedule.tomorrowHash;
+
+  state.schedules[queue] = {
+    byDate: nextByDate,
+    lastCheckedAt: new Date().toISOString(),
+  };
+  saveState(state);
+}
+
 async function getScheduleWithImage(queue, forceRefresh = false) {
   const cached = scheduleCache.get(queue);
   if (!forceRefresh && cached && Date.now() - cached.cachedAt < ON_DEMAND_CACHE_TTL_MS) {
@@ -102,13 +114,8 @@ async function sendScheduleCard(ctx, queue, prefix = "") {
   const { schedule, imgBuffer } = await getScheduleWithImage(queue);
   const caption = formatScheduleCaption(schedule, prefix);
 
-  if (!state.schedules[queue]) {
-    state.schedules[queue] = {
-      todayHash: schedule.todayHash,
-      tomorrowHash: schedule.tomorrowHash,
-      lastCheckedAt: new Date().toISOString(),
-    };
-    saveState(state);
+  if (!state.schedules[queue] || !state.schedules[queue].byDate) {
+    updateStoredDates(queue, schedule);
   }
 
   await ctx.replyWithPhoto(new InputFile(imgBuffer, `schedule_${queue}.png`), {
@@ -166,7 +173,6 @@ function toggleNotifications(ctx, forceValue = null) {
   );
 }
 
-// Commands
 bot.command("start", async (ctx) => {
   const user = getUser(ctx.chat.id);
   const queueNote = user.queue
@@ -246,7 +252,6 @@ bot.command("address", async (ctx) => {
   }
 });
 
-// Inline queue selection callback
 bot.callbackQuery(/^set_queue:(.+)$/, async (ctx) => {
   const queue = ctx.match[1];
   if (!VALID_QUEUES.includes(queue)) {
@@ -272,7 +277,6 @@ bot.callbackQuery(/^set_queue:(.+)$/, async (ctx) => {
   }
 });
 
-// Reply keyboard button handlers
 bot.hears("📊 Графік зараз", handleShowSchedule);
 bot.hears("⚡️ Обрати чергу", (ctx) =>
   ctx.reply("Оберіть вашу чергу відключень:", { reply_markup: getQueueInlineKeyboard() })
@@ -288,7 +292,6 @@ bot.hears("ℹ️ Статус", (ctx) => {
   );
 });
 
-// Safe Telegram photo broadcast with pacing and 429 retry_after handling
 async function notifySubscriber(chatId, queue, imgBuffer, caption) {
   try {
     await bot.api.sendPhoto(
@@ -315,7 +318,6 @@ async function notifySubscriber(chatId, queue, imgBuffer, caption) {
   }
 }
 
-// Staggered polling: evenly distributes queue checks across POLL_INTERVAL_MS
 let isShuttingDown = false;
 let pollTimeoutId = null;
 
@@ -323,27 +325,21 @@ async function checkSingleQueue(queue, chatIds) {
   const schedule = await fetchScheduleByQueue(queue);
   const prev = state.schedules[queue];
 
-  if (!prev) {
-    state.schedules[queue] = {
-      todayHash: schedule.todayHash,
-      tomorrowHash: schedule.tomorrowHash,
-      lastCheckedAt: new Date().toISOString(),
-    };
-    saveState(state);
+  // Seed baseline silently on first run (or migrating from older state format)
+  if (!prev || !prev.byDate) {
+    updateStoredDates(queue, schedule);
     return;
   }
 
-  const todayChanged = prev.todayHash !== schedule.todayHash;
-  const tomorrowChanged = prev.tomorrowHash !== schedule.tomorrowHash;
+  const prevByDate = prev.byDate;
+  const todayChanged =
+    schedule.todayHash !== null && prevByDate[schedule.todayDate] !== schedule.todayHash;
+  const tomorrowChanged =
+    schedule.tomorrowHash !== null && prevByDate[schedule.tomorrowDate] !== schedule.tomorrowHash;
+
+  updateStoredDates(queue, schedule);
 
   if (todayChanged || tomorrowChanged) {
-    state.schedules[queue] = {
-      todayHash: schedule.todayHash,
-      tomorrowHash: schedule.tomorrowHash,
-      lastCheckedAt: new Date().toISOString(),
-    };
-    saveState(state);
-
     const imgBuffer = await renderScheduleImage(schedule);
     scheduleCache.set(queue, { schedule, imgBuffer, cachedAt: Date.now() });
 
@@ -363,9 +359,6 @@ async function checkSingleQueue(queue, chatIds) {
         await sleep(TELEGRAM_SEND_PACE_MS);
       }
     }
-  } else {
-    state.schedules[queue].lastCheckedAt = new Date().toISOString();
-    saveState(state);
   }
 }
 
@@ -388,7 +381,6 @@ async function runStaggeredPollCycle() {
     return;
   }
 
-  // Spread requests evenly across the entire polling window (in ms)
   const slotDelayMs = Math.max(500, Math.floor(POLL_INTERVAL_MS / activeQueues.length));
   let rateLimited = false;
 
@@ -419,11 +411,15 @@ async function runStaggeredPollCycle() {
   }
 }
 
-function shutdown(signal) {
+async function shutdown(signal) {
   console.log(`Received ${signal}, shutting down...`);
   isShuttingDown = true;
   if (pollTimeoutId) clearTimeout(pollTimeoutId);
-  bot.stop();
+  try {
+    await bot.stop();
+  } catch (err) {
+    console.error("Error stopping bot:", err.message);
+  }
   process.exit(0);
 }
 

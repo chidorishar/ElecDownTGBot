@@ -90,11 +90,10 @@ function extractDay(rows, targetDate, queue) {
 }
 
 function buildDayHash(dayData) {
-  if (!dayData) return "NONE";
-  const intervalsKey = dayData.intervals
+  if (!dayData) return null;
+  return dayData.intervals
     .map((i) => `${i.from}-${i.to}:${i.status}`)
     .join("|");
-  return `${dayData.eventDate}#${intervalsKey}`;
 }
 
 async function fetchScheduleByQueue(queue) {
@@ -228,7 +227,6 @@ function formatScheduleCaption(schedule, prefix = "") {
     `🕒 Перевірено: ${now.dateStr} ${now.timeStr}`,
   ].join("\n");
 
-  // Telegram photo captions have a strict 1024-character limit
   if (text.length <= 1024) {
     return text;
   }
