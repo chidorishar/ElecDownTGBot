@@ -16,6 +16,13 @@ const DEFAULT_HEADERS = {
   Referer: "https://svitlo.oe.if.ua/",
 };
 
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
 function getKyivDateParts(offsetDays = 0) {
   const now = new Date();
   const target = new Date(now.getTime() + offsetDays * 24 * 60 * 60 * 1000);
@@ -91,6 +98,10 @@ function buildDayHash(dayData) {
 }
 
 async function fetchScheduleByQueue(queue) {
+  if (!VALID_QUEUES.includes(queue)) {
+    throw new Error(`Invalid queue: ${queue}`);
+  }
+
   const response = await axios.get("https://be-svitlo.oe.if.ua/schedule-by-queue", {
     params: { queue },
     headers: DEFAULT_HEADERS,
@@ -116,7 +127,7 @@ async function fetchScheduleByQueue(queue) {
 }
 
 async function findQueueBySearch(query) {
-  const trimmed = String(query || "").trim();
+  const trimmed = String(query || "").trim().slice(0, 120);
   const isAccount = /^\d+$/.test(trimmed);
 
   const payload = new URLSearchParams({
@@ -139,7 +150,8 @@ async function findQueueBySearch(query) {
 
   const current = response.data?.current;
   if (current && current.hasQueue === "yes" && current.queue && current.subQueue) {
-    return `${current.queue}.${current.subQueue}`;
+    const candidate = `${current.queue}.${current.subQueue}`;
+    return VALID_QUEUES.includes(candidate) ? candidate : null;
   }
   return null;
 }
@@ -152,14 +164,14 @@ function getCurrentStatus(todayData, nowMinutes) {
     if (end === 0 && start > 0) end = 24 * 60;
     if (nowMinutes >= start && nowMinutes < end) {
       if (iv.status === 2) {
-        return { state: "possible", label: `🟡 Можливе відключення (до ${iv.to})` };
+        return { state: "possible", label: `🟡 Можливе відключення (до ${escapeHtml(iv.to)})` };
       }
-      return { state: "off", label: `🔴 Зараз відключення (до ${iv.to})` };
+      return { state: "off", label: `🔴 Зараз відключення (до ${escapeHtml(iv.to)})` };
     }
   }
   const upcoming = todayData.intervals.find((iv) => timeToMinutes(iv.from) > nowMinutes);
   if (upcoming) {
-    return { state: "on", label: `🟢 Зараз світло є (вимкнення о ${upcoming.from})` };
+    return { state: "on", label: `🟢 Зараз світло є (вимкнення о ${escapeHtml(upcoming.from)})` };
   }
   return { state: "on", label: "🟢 Зараз світло є (вимкнень більше не заплановано)" };
 }
@@ -183,32 +195,30 @@ function formatDurationUk(totalMinutes) {
 
 function formatDayBlock(title, dateStr, dayData) {
   if (!dayData) {
-    return `<b>${title} (${dateStr}):</b>\n<i>Графік ще не опубліковано</i>`;
+    return `<b>${escapeHtml(title)} (${escapeHtml(dateStr)}):</b>\n<i>Графік ще не опубліковано</i>`;
   }
   if (dayData.intervals.length === 0) {
-    return `<b>${title} (${dateStr}):</b>\n🟢 Відключень не заплановано`;
+    return `<b>${escapeHtml(title)} (${escapeHtml(dateStr)}):</b>\n🟢 Відключень не заплановано`;
   }
   const lines = dayData.intervals.map((iv) => {
     const icon = iv.status === 2 ? "🟡" : "🔴";
     const note = iv.status === 2 ? " (можливо)" : "";
-    return `${icon} ${iv.from} – ${iv.to}${note}`;
+    return `${icon} ${escapeHtml(iv.from)} – ${escapeHtml(iv.to)}${note}`;
   });
   const total = formatDurationUk(calcTotalOutageMinutes(dayData.intervals));
   const approved = dayData.scheduleApprovedSince
-    ? `\n<i>Затверджено: ${dayData.scheduleApprovedSince}</i>`
+    ? `\n<i>Затверджено: ${escapeHtml(dayData.scheduleApprovedSince)}</i>`
     : "";
-  return `<b>${title} (${dateStr})</b> • без світла ~${total}:\n${lines.join("\n")}${approved}`;
+  return `<b>${escapeHtml(title)} (${escapeHtml(dateStr)})</b> • без світла ~${total}:\n${lines.join("\n")}${approved}`;
 }
 
 function formatScheduleCaption(schedule, prefix = "") {
   const now = getKyivNow();
   const status = getCurrentStatus(schedule.today, now.minutesFromMidnight);
-  const header = prefix
-    ? `${prefix}\n\n`
-    : "";
+  const header = prefix ? `${prefix}\n\n` : "";
 
-  return [
-    `${header}⚡️ <b>Черга ${schedule.queue}</b>`,
+  const text = [
+    `${header}⚡️ <b>Черга ${escapeHtml(schedule.queue)}</b>`,
     status.label,
     "",
     formatDayBlock("📅 Сьогодні", schedule.todayDate, schedule.today),
@@ -217,6 +227,12 @@ function formatScheduleCaption(schedule, prefix = "") {
     "",
     `🕒 Перевірено: ${now.dateStr} ${now.timeStr}`,
   ].join("\n");
+
+  // Telegram photo captions have a strict 1024-character limit
+  if (text.length <= 1024) {
+    return text;
+  }
+  return text.slice(0, 1020) + "...";
 }
 
 module.exports = {

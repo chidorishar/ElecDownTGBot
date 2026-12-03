@@ -15,11 +15,44 @@ if (!token) {
   process.exit(1);
 }
 
-const POLL_INTERVAL_MINUTES = Math.max(1, Number(process.env.POLL_INTERVAL_MINUTES) || 5);
-const POLL_INTERVAL_MS = POLL_INTERVAL_MINUTES * 60 * 1000;
+function resolvePollIntervalMs() {
+  const minMs = 1000; // Safety floor: 1 second
+  if (process.env.POLL_INTERVAL_MS) {
+    return Math.max(minMs, Number(process.env.POLL_INTERVAL_MS) || 300000);
+  }
+  if (process.env.POLL_INTERVAL_SECONDS) {
+    return Math.max(minMs, (Number(process.env.POLL_INTERVAL_SECONDS) || 300) * 1000);
+  }
+  if (process.env.POLL_INTERVAL_MINUTES) {
+    return Math.max(minMs, (Number(process.env.POLL_INTERVAL_MINUTES) || 5) * 60 * 1000);
+  }
+  return 300000; // Default: 5 minutes
+}
+
+function formatIntervalLabel(ms) {
+  if (ms < 1000) return `${ms} мс`;
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec} сек`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return secs === 0 ? `${mins} хв` : `${mins} хв ${secs} сек`;
+}
+
+const POLL_INTERVAL_MS = resolvePollIntervalMs();
+const POLL_INTERVAL_LABEL = formatIntervalLabel(POLL_INTERVAL_MS);
+const ON_DEMAND_CACHE_TTL_MS = 60 * 1000; // 60s cache to prevent button-spamming the provider API
+const USER_COOLDOWN_MS = 5 * 1000; // 5s per-user cooldown on on-demand requests
+const TELEGRAM_SEND_PACE_MS = 40; // ~25 msg/sec to stay safely below Telegram's 30 msg/sec limit
 
 const bot = new Bot(token);
 const state = loadState();
+
+const scheduleCache = new Map(); // queue -> { schedule, imgBuffer, cachedAt }
+const userLastRequest = new Map(); // chatId -> timestamp
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function getMainKeyboard() {
   return new Keyboard()
@@ -53,12 +86,22 @@ function getUser(chatId) {
   return state.users[key];
 }
 
-async function sendScheduleCard(ctx, queue, prefix = "") {
+async function getScheduleWithImage(queue, forceRefresh = false) {
+  const cached = scheduleCache.get(queue);
+  if (!forceRefresh && cached && Date.now() - cached.cachedAt < ON_DEMAND_CACHE_TTL_MS) {
+    return cached;
+  }
   const schedule = await fetchScheduleByQueue(queue);
   const imgBuffer = await renderScheduleImage(schedule);
+  const entry = { schedule, imgBuffer, cachedAt: Date.now() };
+  scheduleCache.set(queue, entry);
+  return entry;
+}
+
+async function sendScheduleCard(ctx, queue, prefix = "") {
+  const { schedule, imgBuffer } = await getScheduleWithImage(queue);
   const caption = formatScheduleCaption(schedule, prefix);
 
-  // Cache initial hash if missing
   if (!state.schedules[queue]) {
     state.schedules[queue] = {
       todayHash: schedule.todayHash,
@@ -76,13 +119,19 @@ async function sendScheduleCard(ctx, queue, prefix = "") {
 }
 
 async function handleShowSchedule(ctx) {
-  const user = getUser(ctx.chat.id);
+  const chatId = String(ctx.chat.id);
+  const user = getUser(chatId);
   if (!user.queue) {
-    return ctx.reply(
-      "Спочатку оберіть вашу чергу відключень:",
-      { reply_markup: getQueueInlineKeyboard() }
-    );
+    return ctx.reply("Спочатку оберіть вашу чергу відключень:", {
+      reply_markup: getQueueInlineKeyboard(),
+    });
   }
+
+  const lastReq = userLastRequest.get(chatId) || 0;
+  if (Date.now() - lastReq < USER_COOLDOWN_MS) {
+    return ctx.reply("⏳ Зачекайте кілька секунд перед наступним запитом.");
+  }
+  userLastRequest.set(chatId, Date.now());
 
   try {
     await ctx.replyWithChatAction("upload_photo");
@@ -96,10 +145,9 @@ async function handleShowSchedule(ctx) {
 function toggleNotifications(ctx, forceValue = null) {
   const user = getUser(ctx.chat.id);
   if (!user.queue) {
-    return ctx.reply(
-      "Спочатку оберіть чергу, щоб увімкнути сповіщення:",
-      { reply_markup: getQueueInlineKeyboard() }
-    );
+    return ctx.reply("Спочатку оберіть чергу, щоб увімкнути сповіщення:", {
+      reply_markup: getQueueInlineKeyboard(),
+    });
   }
 
   user.monitoring = forceValue !== null ? forceValue : !user.monitoring;
@@ -108,7 +156,7 @@ function toggleNotifications(ctx, forceValue = null) {
 
   if (user.monitoring) {
     return ctx.reply(
-      `🔔 Сповіщення <b>УВІМКНЕНО</b> для черги <b>${user.queue}</b>.\nПеревіряю сайт кожні ${POLL_INTERVAL_MINUTES} хв і повідомлю, якщо графік зміниться.`,
+      `🔔 Сповіщення <b>УВІМКНЕНО</b> для черги <b>${user.queue}</b>.\nПеревіряю сайт кожні ${POLL_INTERVAL_LABEL} і повідомлю, якщо графік зміниться.`,
       { parse_mode: "HTML", reply_markup: getMainKeyboard() }
     );
   }
@@ -146,20 +194,26 @@ bot.command("queue", (ctx) => {
   });
 });
 
-bot.command("stopInfo", (ctx) => toggleNotifications(ctx, false));
-bot.command("stop", (ctx) => toggleNotifications(ctx, false));
+bot.command(["stopInfo", "stop"], (ctx) => toggleNotifications(ctx, false));
 
 bot.command("status", (ctx) => {
   const user = getUser(ctx.chat.id);
   const qText = user.queue ? `<b>${user.queue}</b>` : "не обрано";
   const mText = user.monitoring ? "🔔 Увімкнено" : "🔕 Вимкнено";
   return ctx.reply(
-    `ℹ️ <b>Статус моніторингу</b>\n• Черга: ${qText}\n• Сповіщення про зміни: ${mText}\n• Інтервал перевірки: кожні ${POLL_INTERVAL_MINUTES} хв`,
+    `ℹ️ <b>Статус моніторингу</b>\n• Черга: ${qText}\n• Сповіщення про зміни: ${mText}\n• Інтервал перевірки: кожні ${POLL_INTERVAL_LABEL}`,
     { parse_mode: "HTML", reply_markup: getMainKeyboard() }
   );
 });
 
 bot.command("address", async (ctx) => {
+  const chatId = String(ctx.chat.id);
+  const lastReq = userLastRequest.get(chatId) || 0;
+  if (Date.now() - lastReq < USER_COOLDOWN_MS) {
+    return ctx.reply("⏳ Зачекайте кілька секунд перед наступним запитом.");
+  }
+  userLastRequest.set(chatId, Date.now());
+
   const query = ctx.match?.trim();
   if (!query) {
     return ctx.reply(
@@ -176,7 +230,7 @@ bot.command("address", async (ctx) => {
       });
     }
 
-    const user = getUser(ctx.chat.id);
+    const user = getUser(chatId);
     user.queue = foundQueue;
     user.monitoring = true;
     user.updatedAt = new Date().toISOString();
@@ -207,7 +261,7 @@ bot.callbackQuery(/^set_queue:(.+)$/, async (ctx) => {
 
   await ctx.answerCallbackQuery({ text: `Обрано чергу ${queue}` });
   await ctx.editMessageText(
-    `✅ Обрано чергу <b>${queue}</b>. Сповіщення про зміни графіка увімкнено (перевірка кожні ${POLL_INTERVAL_MINUTES} хв).`,
+    `✅ Обрано чергу <b>${queue}</b>. Сповіщення про зміни графіка увімкнено (перевірка кожні ${POLL_INTERVAL_LABEL}).`,
     { parse_mode: "HTML" }
   );
 
@@ -229,102 +283,150 @@ bot.hears("ℹ️ Статус", (ctx) => {
   const qText = user.queue ? `<b>${user.queue}</b>` : "не обрано";
   const mText = user.monitoring ? "🔔 Увімкнено" : "🔕 Вимкнено";
   return ctx.reply(
-    `ℹ️ <b>Статус моніторингу</b>\n• Черга: ${qText}\n• Сповіщення про зміни: ${mText}\n• Інтервал перевірки: кожні ${POLL_INTERVAL_MINUTES} хв`,
+    `ℹ️ <b>Статус моніторингу</b>\n• Черга: ${qText}\n• Сповіщення про зміни: ${mText}\n• Інтервал перевірки: кожні ${POLL_INTERVAL_LABEL}`,
     { parse_mode: "HTML", reply_markup: getMainKeyboard() }
   );
 });
 
-// Background polling for schedule changes
-let isPolling = false;
-
-async function pollSchedules() {
-  if (isPolling) return;
-  isPolling = true;
-
+// Safe Telegram photo broadcast with pacing and 429 retry_after handling
+async function notifySubscriber(chatId, queue, imgBuffer, caption) {
   try {
-    const subscribersByQueue = new Map();
-    for (const [chatId, user] of Object.entries(state.users)) {
-      if (user.monitoring && user.queue) {
-        if (!subscribersByQueue.has(user.queue)) {
-          subscribersByQueue.set(user.queue, []);
-        }
-        subscribersByQueue.get(user.queue).push(chatId);
-      }
+    await bot.api.sendPhoto(
+      chatId,
+      new InputFile(imgBuffer, `schedule_${queue}.png`),
+      { caption, parse_mode: "HTML" }
+    );
+  } catch (sendErr) {
+    if (sendErr.error_code === 429 && sendErr.parameters?.retry_after) {
+      const waitMs = (sendErr.parameters.retry_after + 1) * 1000;
+      await sleep(waitMs);
+      await bot.api.sendPhoto(
+        chatId,
+        new InputFile(imgBuffer, `schedule_${queue}.png`),
+        { caption, parse_mode: "HTML" }
+      );
+      return;
     }
-
-    for (const [queue, chatIds] of subscribersByQueue.entries()) {
-      try {
-        const schedule = await fetchScheduleByQueue(queue);
-        const prev = state.schedules[queue];
-
-        if (!prev) {
-          state.schedules[queue] = {
-            todayHash: schedule.todayHash,
-            tomorrowHash: schedule.tomorrowHash,
-            lastCheckedAt: new Date().toISOString(),
-          };
-          saveState(state);
-          continue;
-        }
-
-        const todayChanged = prev.todayHash !== schedule.todayHash;
-        const tomorrowChanged = prev.tomorrowHash !== schedule.tomorrowHash;
-
-        if (todayChanged || tomorrowChanged) {
-          state.schedules[queue] = {
-            todayHash: schedule.todayHash,
-            tomorrowHash: schedule.tomorrowHash,
-            lastCheckedAt: new Date().toISOString(),
-          };
-          saveState(state);
-
-          const changeReasons = [];
-          if (todayChanged) changeReasons.push("сьогодні");
-          if (tomorrowChanged) changeReasons.push("завтра");
-
-          const imgBuffer = await renderScheduleImage(schedule);
-          const caption = formatScheduleCaption(
-            schedule,
-            `🔄 <b>Графік на ${changeReasons.join(" та ")} змінився!</b>`
-          );
-
-          for (const chatId of chatIds) {
-            try {
-              await bot.api.sendPhoto(
-                chatId,
-                new InputFile(imgBuffer, `schedule_${queue}.png`),
-                { caption, parse_mode: "HTML" }
-              );
-            } catch (sendErr) {
-              console.error(`Failed to notify ${chatId}:`, sendErr.message);
-              if (sendErr.error_code === 403 && state.users[chatId]) {
-                state.users[chatId].monitoring = false;
-                saveState(state);
-              }
-            }
-          }
-        } else {
-          state.schedules[queue].lastCheckedAt = new Date().toISOString();
-          saveState(state);
-        }
-      } catch (queueErr) {
-        console.error(`Polling error for queue ${queue}:`, queueErr.message);
-      }
+    console.error(`Failed to notify ${chatId}:`, sendErr.message);
+    if (sendErr.error_code === 403 && state.users[chatId]) {
+      state.users[chatId].monitoring = false;
+      saveState(state);
     }
-  } finally {
-    isPolling = false;
   }
 }
 
-const pollTimer = setInterval(pollSchedules, POLL_INTERVAL_MS);
+// Staggered polling: evenly distributes queue checks across POLL_INTERVAL_MS
+let isShuttingDown = false;
+let pollTimeoutId = null;
 
-// Graceful shutdown for Docker
+async function checkSingleQueue(queue, chatIds) {
+  const schedule = await fetchScheduleByQueue(queue);
+  const prev = state.schedules[queue];
+
+  if (!prev) {
+    state.schedules[queue] = {
+      todayHash: schedule.todayHash,
+      tomorrowHash: schedule.tomorrowHash,
+      lastCheckedAt: new Date().toISOString(),
+    };
+    saveState(state);
+    return;
+  }
+
+  const todayChanged = prev.todayHash !== schedule.todayHash;
+  const tomorrowChanged = prev.tomorrowHash !== schedule.tomorrowHash;
+
+  if (todayChanged || tomorrowChanged) {
+    state.schedules[queue] = {
+      todayHash: schedule.todayHash,
+      tomorrowHash: schedule.tomorrowHash,
+      lastCheckedAt: new Date().toISOString(),
+    };
+    saveState(state);
+
+    const imgBuffer = await renderScheduleImage(schedule);
+    scheduleCache.set(queue, { schedule, imgBuffer, cachedAt: Date.now() });
+
+    const changeReasons = [];
+    if (todayChanged) changeReasons.push("сьогодні");
+    if (tomorrowChanged) changeReasons.push("завтра");
+
+    const caption = formatScheduleCaption(
+      schedule,
+      `🔄 <b>Графік на ${changeReasons.join(" та ")} змінився!</b>`
+    );
+
+    for (let i = 0; i < chatIds.length; i++) {
+      if (isShuttingDown) return;
+      await notifySubscriber(chatIds[i], queue, imgBuffer, caption);
+      if (i < chatIds.length - 1) {
+        await sleep(TELEGRAM_SEND_PACE_MS);
+      }
+    }
+  } else {
+    state.schedules[queue].lastCheckedAt = new Date().toISOString();
+    saveState(state);
+  }
+}
+
+async function runStaggeredPollCycle() {
+  if (isShuttingDown) return;
+
+  const subscribersByQueue = new Map();
+  for (const [chatId, user] of Object.entries(state.users)) {
+    if (user.monitoring && user.queue) {
+      if (!subscribersByQueue.has(user.queue)) {
+        subscribersByQueue.set(user.queue, []);
+      }
+      subscribersByQueue.get(user.queue).push(chatId);
+    }
+  }
+
+  const activeQueues = Array.from(subscribersByQueue.entries());
+  if (activeQueues.length === 0) {
+    pollTimeoutId = setTimeout(runStaggeredPollCycle, POLL_INTERVAL_MS);
+    return;
+  }
+
+  // Spread requests evenly across the entire polling window (in ms)
+  const slotDelayMs = Math.max(500, Math.floor(POLL_INTERVAL_MS / activeQueues.length));
+  let rateLimited = false;
+
+  for (let i = 0; i < activeQueues.length; i++) {
+    if (isShuttingDown) return;
+    const [queue, chatIds] = activeQueues[i];
+
+    try {
+      await checkSingleQueue(queue, chatIds);
+    } catch (err) {
+      const status = err.response?.status;
+      console.error(`Polling error for queue ${queue} (HTTP ${status || "N/A"}):`, err.message);
+      if (status === 429 || status === 403) {
+        console.warn("Rate limit or block detected; backing off for this cycle.");
+        rateLimited = true;
+        break;
+      }
+    }
+
+    if (i < activeQueues.length - 1 && !isShuttingDown) {
+      await sleep(slotDelayMs);
+    }
+  }
+
+  if (!isShuttingDown) {
+    const nextDelay = rateLimited ? POLL_INTERVAL_MS * 2 : slotDelayMs;
+    pollTimeoutId = setTimeout(runStaggeredPollCycle, nextDelay);
+  }
+}
+
 function shutdown(signal) {
   console.log(`Received ${signal}, shutting down...`);
-  clearInterval(pollTimer);
+  isShuttingDown = true;
+  if (pollTimeoutId) clearTimeout(pollTimeoutId);
   bot.stop();
   process.exit(0);
 }
+
 process.once("SIGINT", () => shutdown("SIGINT"));
 process.once("SIGTERM", () => shutdown("SIGTERM"));
 
@@ -334,7 +436,7 @@ bot.catch((err) => {
 
 bot.start({
   onStart: (botInfo) => {
-    console.log(`Бот @${botInfo.username} успішно запущений! Інтервал перевірки: ${POLL_INTERVAL_MINUTES} хв.`);
-    pollSchedules();
+    console.log(`Бот @${botInfo.username} успішно запущений! Інтервал циклу: ${POLL_INTERVAL_LABEL}.`);
+    runStaggeredPollCycle();
   },
 });
