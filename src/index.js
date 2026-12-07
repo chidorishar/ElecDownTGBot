@@ -374,9 +374,14 @@ async function checkSingleQueue(queue, chatIds) {
     if (todayChanged) changeReasons.push("сьогодні");
     if (tomorrowChanged) changeReasons.push("завтра");
 
+    const hasOutage =
+      (todayChanged && (schedule.today?.intervals?.length || 0) > 0) ||
+      (tomorrowChanged && (schedule.tomorrow?.intervals?.length || 0) > 0);
+
     const caption = formatScheduleCaption(
       schedule,
-      `🔄 <b>Графік на ${changeReasons.join(" та ")} змінився!</b>`
+      `🔄 <b>Графік на ${changeReasons.join(" та ")} змінився!</b>`,
+      { includeQuote: true, hasOutage }
     );
 
     for (let i = 0; i < chatIds.length; i++) {

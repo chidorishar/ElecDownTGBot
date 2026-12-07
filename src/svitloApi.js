@@ -1,3 +1,4 @@
+const { getRandomGachiQuote } = require("./quotes");
 const axios = require("axios");
 
 const VALID_QUEUES = [
@@ -226,10 +227,20 @@ function formatDayBlock(title, dateStr, dayData, maxLines = Infinity, includeApp
   return `<b>${escapeHtml(title)}</b> <tg-spoiler>(${escapeHtml(dateStr)}) • без світла ~${total}</tg-spoiler>:\n${lines.join("\n")}${approved}`;
 }
 
-function formatScheduleCaption(schedule, prefix = "") {
+function formatScheduleCaption(schedule, prefix = "", options = {}) {
   const now = getKyivNow();
   const status = getCurrentStatus(schedule.today, now.minutesFromMidnight);
   const header = prefix ? `${prefix}\n\n` : "";
+
+  let quoteLine = "";
+  if (options.includeQuote) {
+    const hasOutage =
+      typeof options.hasOutage === "boolean"
+        ? options.hasOutage
+        : Boolean(schedule.today?.intervals?.length || schedule.tomorrow?.intervals?.length);
+    const q = getRandomGachiQuote(hasOutage);
+    quoteLine = `\n<tg-spoiler><i>«${escapeHtml(q.text)}» @${escapeHtml(q.author)}</i></tg-spoiler>`;
+  }
 
   const build = (maxLines, includeApproved) =>
     [
@@ -240,7 +251,7 @@ function formatScheduleCaption(schedule, prefix = "") {
       "",
       formatDayBlock("📆 Завтра", schedule.tomorrowDate, schedule.tomorrow, maxLines, includeApproved),
       "",
-      `<tg-spoiler>🕒 Перевірено: ${now.dateStr} ${now.timeStr}</tg-spoiler>`,
+      `<tg-spoiler>🕒 Перевірено: ${now.dateStr} ${now.timeStr}</tg-spoiler>${quoteLine}`,
     ].join("\n");
 
   // Gracefully compact caption without ever breaking HTML tags
