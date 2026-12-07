@@ -1,4 +1,19 @@
 const assert = require("assert");
+const Module = require("module");
+
+// Allow running unit tests even before npm install by stubbing axios if missing
+const origLoad = Module._load;
+Module._load = function (request, parent, isMain) {
+  try {
+    return origLoad.apply(this, arguments);
+  } catch (err) {
+    if (request === "axios" && err.code === "MODULE_NOT_FOUND") {
+      return { get: async () => ({ data: [] }), post: async () => ({ data: {} }) };
+    }
+    throw err;
+  }
+};
+
 const {
   VALID_QUEUES,
   escapeHtml,
@@ -55,6 +70,8 @@ const caption = formatScheduleCaption(bigSchedule, "🔄 <b>Графік змі�
 assert.ok(caption.length <= 1024, `Caption exceeded 1024 chars: ${caption.length}`);
 assert.strictEqual((caption.match(/<b>/g) || []).length, (caption.match(/<\/b>/g) || []).length);
 assert.strictEqual((caption.match(/<i>/g) || []).length, (caption.match(/<\/i>/g) || []).length);
+assert.strictEqual((caption.match(/<tg-spoiler>/g) || []).length, (caption.match(/<\/tg-spoiler>/g) || []).length);
+assert.ok(caption.includes("<tg-spoiler>"), "Expected spoiler tags in caption");
 
 // 6. Status detection
 const st = getCurrentStatus(

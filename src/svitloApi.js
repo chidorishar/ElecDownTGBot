@@ -201,10 +201,10 @@ function formatDurationUk(totalMinutes) {
 
 function formatDayBlock(title, dateStr, dayData, maxLines = Infinity, includeApproved = true) {
   if (!dayData) {
-    return `<b>${escapeHtml(title)} (${escapeHtml(dateStr)}):</b>\n<i>Графік ще не опубліковано</i>`;
+    return `<b>${escapeHtml(title)}</b> <tg-spoiler>(${escapeHtml(dateStr)})</tg-spoiler><b>:</b>\n<i>Графік ще не опубліковано</i>`;
   }
   if (dayData.intervals.length === 0) {
-    return `<b>${escapeHtml(title)} (${escapeHtml(dateStr)}):</b>\n🟢 Відключень не заплановано`;
+    return `<b>${escapeHtml(title)}</b> <tg-spoiler>(${escapeHtml(dateStr)})</tg-spoiler><b>:</b>\n🟢 Відключень не заплановано`;
   }
 
   const totalCount = dayData.intervals.length;
@@ -221,9 +221,9 @@ function formatDayBlock(title, dateStr, dayData, maxLines = Infinity, includeApp
   const total = formatDurationUk(calcTotalOutageMinutes(dayData.intervals));
   const approved =
     includeApproved && dayData.scheduleApprovedSince
-      ? `\n<i>Затверджено: ${escapeHtml(dayData.scheduleApprovedSince)}</i>`
+      ? `\n<tg-spoiler><i>Затверджено: ${escapeHtml(dayData.scheduleApprovedSince)}</i></tg-spoiler>`
       : "";
-  return `<b>${escapeHtml(title)} (${escapeHtml(dateStr)})</b> • без світла ~${total}:\n${lines.join("\n")}${approved}`;
+  return `<b>${escapeHtml(title)}</b> <tg-spoiler>(${escapeHtml(dateStr)}) • без світла ~${total}</tg-spoiler>:\n${lines.join("\n")}${approved}`;
 }
 
 function formatScheduleCaption(schedule, prefix = "") {
@@ -240,7 +240,7 @@ function formatScheduleCaption(schedule, prefix = "") {
       "",
       formatDayBlock("📆 Завтра", schedule.tomorrowDate, schedule.tomorrow, maxLines, includeApproved),
       "",
-      `🕒 Перевірено: ${now.dateStr} ${now.timeStr}`,
+      `<tg-spoiler>🕒 Перевірено: ${now.dateStr} ${now.timeStr}</tg-spoiler>`,
     ].join("\n");
 
   // Gracefully compact caption without ever breaking HTML tags
